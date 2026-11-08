@@ -1,9 +1,14 @@
 const $ = (id) => document.getElementById(id);
 
 const PRESETS = {
-  original: { speed: 1, pitch: 0, reverb: 0, bass: 0, volume: 100 },
-  slowed: { speed: 0.86, pitch: -2, reverb: 46, bass: 2, volume: 100 },
-  nightcore: { speed: 1.2, pitch: 4, reverb: 4, bass: 1, volume: 100 },
+  none:      { speed: 1.00, pitch: 1.00, reverb: 0,  bass: 0, volume: 100 },
+  slowed:    { speed: 0.80, pitch: 0.80, reverb: 40, bass: 0, volume: 100 },
+  nightcore: { speed: 1.20, pitch: 1.20, reverb: 0,  bass: 0, volume: 100 },
+  deep:      { speed: 0.90, pitch: 0.90, reverb: 28, bass: 4, volume: 100 },
+  vaporwave: { speed: 0.85, pitch: 0.85, reverb: 60, bass: 2, volume: 95 },
+  chipmunk:  { speed: 1.25, pitch: 1.32, reverb: 8,  bass: 0, volume: 100 },
+  dreamy:    { speed: 0.95, pitch: 0.95, reverb: 65, bass: 1, volume: 100 },
+  bass:      { speed: 1.00, pitch: 1.00, reverb: 0,  bass: 6, volume: 100 },
 };
 
 const state = {
@@ -23,19 +28,26 @@ const state = {
   dryGain: null,
   wetGain: null,
   masterGain: null,
-  limiter: null,
   isPlaying: false,
   isLooping: false,
   offsetAtStart: 0,
   startedAt: 0,
   pausedPosition: 0,
   speed: 1,
-  pitch: 0,
+  pitch: 1,
+  activePreset: 'none',
   reverb: 0,
   bass: 0,
   volume: 100,
   raf: null,
   toastTimer: null,
+};
+
+const mastering = {
+  tracks: [],
+  targetLufs: -14,
+  truePeakCeiling: -1,
+  busy: false,
 };
 
 const elements = {
@@ -51,6 +63,17 @@ const elements = {
   speedValue: $('speedValue'), pitchValue: $('pitchValue'), reverbValue: $('reverbValue'),
   bassValue: $('bassValue'), volumeValue: $('volumeValue'), downloadButton: $('downloadButton'),
   statusLine: $('statusLine'), toast: $('toast'),
+  remixView: $('remixView'), masteringView: $('masteringView'), remixActions: $('remixActions'),
+  pageTitle: $('pageTitle'), pageEyebrow: $('pageEyebrow'),
+  masterFileInput: $('masterFileInput'), masterDropzone: $('masterDropzone'), masterTrackList: $('masterTrackList'),
+  masterEmpty: $('masterEmpty'), masterCountBadge: $('masterCountBadge'), masterClearButton: $('masterClearButton'), masterAllButton: $('masterAllButton'),
+  masterProgressWrap: $('masterProgressWrap'), masterProgressText: $('masterProgressText'),
+  masterProgressPercent: $('masterProgressPercent'), masterProgressFill: $('masterProgressFill'),
+  masterAverageLufs: $('masterAverageLufs'), masterLoudnessSpread: $('masterLoudnessSpread'),
+  masterSpreadHint: $('masterSpreadHint'), masterTrackCount: $('masterTrackCount'),
+  masterAnalysisState: $('masterAnalysisState'), masterAveragePeak: $('masterAveragePeak'),
+  masterTargetValue: $('masterTargetValue'), masterTargetSlider: $('masterTargetSlider'),
+  masterTargetCustomValue: $('masterTargetCustomValue'), truePeakCeiling: $('truePeakCeiling'),
 };
 
 function setStatus(message, kind = '') {
@@ -95,7 +118,7 @@ function updateSliderFill(slider) {
 
 function updateEffectLabels() {
   elements.speedValue.textContent = `${state.speed.toFixed(2)}×`;
-  elements.pitchValue.textContent = `${state.pitch > 0 ? '+' : ''}${state.pitch} st`;
+  elements.pitchValue.textContent = `${state.pitch.toFixed(2)}×`;
   elements.reverbValue.textContent = `${state.reverb}%`;
   elements.bassValue.textContent = `${state.bass > 0 ? '+' : ''}${state.bass} dB`;
   elements.volumeValue.textContent = `${state.volume}%`;
@@ -103,13 +126,21 @@ function updateEffectLabels() {
   elements.quickVolume.value = String(state.volume);
 }
 
-function applySettings(settings, announce = true) {
-  const oldEffectiveRate = state.usingFallback
-    ? state.speed * Math.pow(2, state.pitch / 12)
-    : state.speed;
-  const newEffectiveRate = state.usingFallback
-    ? settings.speed * Math.pow(2, settings.pitch / 12)
-    : settings.speed;
+function pitchRatioToSemitones(ratio) {
+  return 12 * Math.log2(Math.max(0.01, ratio));
+}
+
+function updatePresetSelection() {
+  document.querySelectorAll('.preset-card[data-preset]').forEach((button) => {
+    const active = button.dataset.preset === state.activePreset;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+}
+
+function applySettings(settings, announce = true, presetKey = null) {
+  const oldEffectiveRate = state.usingFallback ? state.speed * state.pitch : state.speed;
+  const newEffectiveRate = state.usingFallback ? settings.speed * settings.pitch : settings.speed;
   if (state.isPlaying && Math.abs(oldEffectiveRate - newEffectiveRate) > 0.0001) {
     const position = getCurrentPosition();
     state.offsetAtStart = position;
@@ -120,20 +151,22 @@ function applySettings(settings, announce = true) {
   state.reverb = settings.reverb;
   state.bass = settings.bass;
   state.volume = settings.volume;
+  state.activePreset = presetKey;
   elements.speedSlider.value = String(state.speed);
   elements.pitchSlider.value = String(state.pitch);
   elements.reverbSlider.value = String(state.reverb);
   elements.bassSlider.value = String(state.bass);
   elements.volumeSlider.value = String(state.volume);
   updateEffectLabels();
+  updatePresetSelection();
 
   if (state.source && state.isPlaying) {
     const now = state.audioContext.currentTime;
-    const effectiveRate = state.usingFallback ? state.speed * Math.pow(2, state.pitch / 12) : state.speed;
+    const effectiveRate = state.usingFallback ? state.speed * state.pitch : state.speed;
     state.source.playbackRate.setTargetAtTime(effectiveRate, now, 0.025);
     if (state.stNode) {
       state.stNode.playbackRate.setTargetAtTime(state.speed, now, 0.025);
-      state.stNode.pitchSemitones.setTargetAtTime(state.pitch, now, 0.025);
+      state.stNode.pitchSemitones.setTargetAtTime(pitchRatioToSemitones(state.pitch), now, 0.025);
     }
   }
   if (state.eq) state.eq.gain.setTargetAtTime(state.bass, state.audioContext.currentTime, 0.025);
@@ -226,7 +259,7 @@ function selectTrack(id) {
   elements.wavePlaceholder.style.display = 'none';
   renderTrackList();
   drawWaveform(track.buffer, 0);
-  applySettings(PRESETS.original, false);
+  applySettings(PRESETS.none, false, 'none');
   setStatus('Трек готов. Выбери пресет или настрой эффекты вручную.');
 }
 
@@ -257,7 +290,7 @@ function resetEditor() {
   const ctx = elements.waveCanvas.getContext('2d');
   ctx.clearRect(0, 0, elements.waveCanvas.width, elements.waveCanvas.height);
   elements.miniProgressFill.style.width = '0%';
-  applySettings(PRESETS.original, false);
+  applySettings(PRESETS.none, false, 'none');
   updatePlayButton(false);
   renderTrackList();
   setStatus('Добавь трек, чтобы начать.');
@@ -290,13 +323,13 @@ function drawWaveform(buffer, progress = 0) {
     const barH = Math.max(3, eased * 82);
     const x = i * gap + (gap - barW) / 2;
     const y = (height - barH) / 2;
-    ctx.fillStyle = (i / bars) <= progress ? '#e6a7fb' : 'rgba(181,132,202,.45)';
+    ctx.fillStyle = (i / bars) <= progress ? '#ffb35f' : 'rgba(255,187,124,.48)';
     roundRect(ctx, x, y, barW, barH, barW / 2);
   }
   if (progress > 0) {
     const x = Math.min(width - 1, width * progress);
-    ctx.fillStyle = '#fff2ff';
-    ctx.shadowColor = '#e1a0ff';
+    ctx.fillStyle = '#fff3e8';
+    ctx.shadowColor = '#ffae50';
     ctx.shadowBlur = 9;
     ctx.beginPath(); ctx.arc(x, height / 2, 3.2, 0, Math.PI * 2); ctx.fill();
     ctx.shadowBlur = 0;
@@ -314,7 +347,7 @@ function getCurrentPosition() {
   if (!track) return 0;
   if (state.isPlaying && state.audioContext) {
     const elapsed = Math.max(0, state.audioContext.currentTime - state.startedAt);
-    const effectiveRate = state.usingFallback ? state.speed * Math.pow(2, state.pitch / 12) : state.speed;
+    const effectiveRate = state.usingFallback ? state.speed * state.pitch : state.speed;
     return Math.min(track.duration, state.offsetAtStart + elapsed * effectiveRate);
   }
   return Math.min(track.duration, state.pausedPosition);
@@ -387,27 +420,21 @@ function createImpulse(context, seconds = 2.8, decay = 2.25) {
 function buildEffectGraph(ctx, sourceNode, useSoundTouch = false) {
   const eq = ctx.createBiquadFilter();
   eq.type = 'lowshelf';
-  eq.frequency.value = 145;
+  eq.frequency.value = 120;
   eq.gain.value = state.bass;
   const dry = ctx.createGain();
   const convolver = ctx.createConvolver();
   convolver.buffer = createImpulse(ctx);
   const wet = ctx.createGain();
   const master = ctx.createGain();
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -3;
-  limiter.knee.value = 2;
-  limiter.ratio.value = 10;
-  limiter.attack.value = 0.003;
-  limiter.release.value = 0.18;
   dry.gain.value = 1 - state.reverb / 100 * .24;
   wet.gain.value = state.reverb / 100 * .72;
   master.gain.value = state.volume / 100;
   sourceNode.connect(eq);
   eq.connect(dry); dry.connect(master);
   eq.connect(convolver); convolver.connect(wet); wet.connect(master);
-  master.connect(limiter); limiter.connect(ctx.destination);
-  return { eq, dryGain: dry, wetGain: wet, convolver, masterGain: master, limiter };
+  master.connect(ctx.destination);
+  return { eq, dryGain: dry, wetGain: wet, convolver, masterGain: master };
 }
 
 async function startPlayback(position = state.pausedPosition) {
@@ -426,10 +453,10 @@ async function startPlayback(position = state.pausedPosition) {
       stNode = new state.soundTouchNodeClass({ context: ctx });
       source.connect(stNode);
       stNode.playbackRate.value = state.speed;
-      stNode.pitchSemitones.value = state.pitch;
+      stNode.pitchSemitones.value = pitchRatioToSemitones(state.pitch);
       inputNode = stNode;
     } else {
-      source.playbackRate.value = state.speed * Math.pow(2, state.pitch / 12);
+      source.playbackRate.value = state.speed * state.pitch;
     }
     const graph = buildEffectGraph(ctx, inputNode);
     state.source = source;
@@ -530,11 +557,12 @@ function drawProgressAfterResize() {
   if (track) drawWaveform(track.buffer, getCurrentPosition() / track.duration);
 }
 
-function encodeWav(buffer) {
+function encodeWav(buffer, bitDepth = 16) {
+  if (![16, 24].includes(bitDepth)) throw new Error('Поддерживается экспорт WAV 16-bit или 24-bit.');
   const channels = buffer.numberOfChannels;
   const sampleRate = buffer.sampleRate;
   const frames = buffer.length;
-  const bytesPerSample = 2;
+  const bytesPerSample = bitDepth / 8;
   const blockAlign = channels * bytesPerSample;
   const dataSize = frames * blockAlign;
   const arrayBuffer = new ArrayBuffer(44 + dataSize);
@@ -544,14 +572,23 @@ function encodeWav(buffer) {
   writeString(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
   view.setUint16(22, channels, true); view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * blockAlign, true); view.setUint16(32, blockAlign, true);
-  view.setUint16(34, 16, true); writeString(36, 'data'); view.setUint32(40, dataSize, true);
+  view.setUint16(34, bitDepth, true); writeString(36, 'data'); view.setUint32(40, dataSize, true);
   const channelData = Array.from({ length: channels }, (_, i) => buffer.getChannelData(i));
   let offset = 44;
   for (let frame = 0; frame < frames; frame++) {
     for (let channel = 0; channel < channels; channel++) {
-      const sample = Math.max(-1, Math.min(1, channelData[channel][frame]));
-      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
-      offset += 2;
+      let sample = Math.max(-1, Math.min(1, channelData[channel][frame]));
+      if (bitDepth === 16) {
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      } else {
+        sample = Math.max(-1, Math.min(1, sample + (Math.random() - Math.random()) / 0x800000));
+        let value = Math.round(sample < 0 ? sample * 0x800000 : sample * 0x7fffff);
+        if (value < 0) value += 0x1000000;
+        view.setUint8(offset, value & 0xff);
+        view.setUint8(offset + 1, (value >> 8) & 0xff);
+        view.setUint8(offset + 2, (value >> 16) & 0xff);
+      }
+      offset += bytesPerSample;
     }
   }
   return new Blob([arrayBuffer], { type: 'audio/wav' });
@@ -565,14 +602,13 @@ async function renderEffects(inputBuffer, settings) {
   const ctx = new OfflineContext(inputBuffer.numberOfChannels, length, inputBuffer.sampleRate);
   const source = ctx.createBufferSource();
   source.buffer = inputBuffer;
-  const eq = ctx.createBiquadFilter(); eq.type = 'lowshelf'; eq.frequency.value = 145; eq.gain.value = settings.bass;
+  const eq = ctx.createBiquadFilter(); eq.type = 'lowshelf'; eq.frequency.value = 120; eq.gain.value = settings.bass;
   const dry = ctx.createGain(); dry.gain.value = 1 - settings.reverb / 100 * .24;
   const convolver = ctx.createConvolver(); convolver.buffer = createImpulse(ctx);
   const wet = ctx.createGain(); wet.gain.value = settings.reverb / 100 * .72;
   const master = ctx.createGain(); master.gain.value = settings.volume / 100;
-  const limiter = ctx.createDynamicsCompressor(); limiter.threshold.value = -3; limiter.knee.value = 2; limiter.ratio.value = 10; limiter.attack.value = .003; limiter.release.value = .18;
   source.connect(eq); eq.connect(dry); dry.connect(master); eq.connect(convolver); convolver.connect(wet); wet.connect(master);
-  master.connect(limiter); limiter.connect(ctx.destination);
+  master.connect(ctx.destination);
   source.start(0);
   return ctx.startRendering();
 }
@@ -595,24 +631,24 @@ async function exportTrack() {
   setStatus('Готовлю аудио для экспорта. Не закрывай вкладку…');
   try {
     let processed = track.buffer;
-    if ((Math.abs(state.speed - 1) > .001 || state.pitch !== 0) && !state.processOffline && !state.workletFailed) {
+    if ((Math.abs(state.speed - 1) > .001 || Math.abs(state.pitch - 1) > .001) && !state.processOffline && !state.workletFailed) {
       const context = await getAudioContext();
       await loadSoundTouch(context);
     }
-    if (Math.abs(state.speed - 1) > .001 || state.pitch !== 0) {
+    if (Math.abs(state.speed - 1) > .001 || Math.abs(state.pitch - 1) > .001) {
       if (state.processOffline && !state.workletFailed) {
         setStatus('Изменяю темп и высоту тона…');
         processed = await state.processOffline({
           input: track.buffer,
           processorUrl: state.processorUrl,
-          pitchSemitones: state.pitch,
+          pitchSemitones: pitchRatioToSemitones(state.pitch),
           playbackRate: state.speed,
           stretchParameters: { overlapMs: 12 },
         });
       } else {
         setStatus('Применяю запасной режим изменения скорости и тона…');
         const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-        const rate = state.speed * Math.pow(2, state.pitch / 12);
+        const rate = state.speed * state.pitch;
         const outLength = Math.ceil(track.buffer.length / rate);
         const ctx = new OfflineContext(track.buffer.numberOfChannels, outLength, track.buffer.sampleRate);
         const source = ctx.createBufferSource(); source.buffer = track.buffer; source.playbackRate.value = rate; source.connect(ctx.destination); source.start(0);
@@ -637,6 +673,485 @@ async function exportTrack() {
   }
 }
 
+function switchView(view) {
+  const showMastering = view === 'mastering';
+  const mobileView = showMastering ? 'mastering' : 'remix';
+  elements.remixView.hidden = showMastering;
+  elements.masteringView.hidden = !showMastering;
+  elements.remixActions.hidden = showMastering;
+  document.body.classList.toggle('mastering-active', showMastering);
+  elements.pageEyebrow.textContent = showMastering ? 'ALBUM LOUDNESS WORKSPACE' : 'YOUR PERSONAL AUDIO LAB';
+  elements.pageTitle.innerHTML = showMastering ? 'Album mastering<span class="title-dot">.</span>' : 'Remix studio<span class="title-dot">.</span>';
+  document.querySelectorAll('[data-view]').forEach((link) => {
+    const isMobileLink = link.classList.contains('mobile-view-link');
+    const active = link.dataset.view === (isMobileLink ? mobileView : view);
+    link.classList.toggle('active', active);
+    if (!isMobileLink && link.matches('a.nav-link')) link.setAttribute('aria-current', active ? 'page' : 'false');
+  });
+  if (showMastering) renderMasterStats();
+  if (view === 'queue') $('library').scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+}
+
+function setMasterControlsDisabled(disabled) {
+  elements.masterDropzone.disabled = disabled;
+  elements.masterFileInput.disabled = disabled;
+  elements.masterTargetSlider.disabled = disabled;
+  elements.truePeakCeiling.disabled = disabled;
+  document.querySelectorAll('.target-preset').forEach((button) => { button.disabled = disabled; });
+}
+
+function setMasterProgress(percent, message) {
+  const safePercent = Math.max(0, Math.min(100, percent));
+  elements.masterProgressWrap.hidden = false;
+  elements.masterProgressText.textContent = message;
+  elements.masterProgressPercent.textContent = `${Math.round(safePercent)}%`;
+  elements.masterProgressFill.style.width = `${safePercent}%`;
+}
+
+function hideMasterProgress() {
+  elements.masterProgressWrap.hidden = true;
+  elements.masterProgressFill.style.width = '0%';
+}
+
+function masterDbToGain(db) { return Math.pow(10, db / 20); }
+function masterGainToDb(gain) { return 20 * Math.log10(Math.max(1e-12, gain)); }
+function formatLufs(value) { return Number.isFinite(value) ? `${value < 0 ? '−' : '+'}${Math.abs(value).toFixed(1)} LUFS` : '—'; }
+function formatDbtp(value) { return Number.isFinite(value) ? `${value < 0 ? '−' : '+'}${Math.abs(value).toFixed(1)} dBTP` : '—'; }
+function cleanAudioName(name) { return String(name).replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'audio'; }
+
+function loudnessChannelWeights(channelCount) {
+  if (channelCount === 1) return [1];
+  if (channelCount === 2) return [1, 1];
+  if (channelCount === 3) return [1, 1, 1];
+  if (channelCount === 4) return [1, 1, 1.41, 1.41];
+  if (channelCount === 5) return [1, 1, 1, 1.41, 1.41];
+  if (channelCount === 6) return [1, 1, 1, 0, 1.41, 1.41];
+  return Array.from({ length: channelCount }, (_, index) => index === 3 ? 0 : (index >= 4 ? 1.41 : 1));
+}
+
+async function analyzeIntegratedLufs(inputBuffer) {
+  const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!OfflineContext) throw new Error('Браузер не поддерживает OfflineAudioContext. Используй актуальный Chrome или Edge.');
+  if (!inputBuffer || !inputBuffer.length) return null;
+  const frames = inputBuffer.length;
+  const context = new OfflineContext(inputBuffer.numberOfChannels, frames, inputBuffer.sampleRate);
+  const source = context.createBufferSource();
+  source.buffer = inputBuffer;
+  const highPass = context.createBiquadFilter();
+  highPass.type = 'highpass';
+  highPass.frequency.value = 38.135;
+  highPass.Q.value = 0.5003;
+  const highShelf = context.createBiquadFilter();
+  highShelf.type = 'highshelf';
+  highShelf.frequency.value = 1681.974;
+  highShelf.Q.value = 0.707;
+  highShelf.gain.value = 4.0;
+  source.connect(highPass);
+  highPass.connect(highShelf);
+  highShelf.connect(context.destination);
+  source.start(0);
+  const filtered = await context.startRendering();
+  const channels = Array.from({ length: filtered.numberOfChannels }, (_, channel) => filtered.getChannelData(channel));
+  const weights = loudnessChannelWeights(filtered.numberOfChannels);
+  const blockLength = Math.max(1, Math.min(frames, Math.round(filtered.sampleRate * 0.4)));
+  const hopLength = Math.max(1, Math.round(filtered.sampleRate * 0.1));
+
+  const frameEnergy = (frame) => {
+    let total = 0;
+    for (let channel = 0; channel < channels.length; channel++) {
+      const sample = channels[channel][frame];
+      total += sample * sample * weights[channel];
+    }
+    return total;
+  };
+  let rollingEnergy = 0;
+  for (let frame = 0; frame < blockLength; frame++) rollingEnergy += frameEnergy(frame);
+  const blockEnergies = [];
+  for (let start = 0; start + blockLength <= frames; start += hopLength) {
+    blockEnergies.push(rollingEnergy / blockLength);
+    const nextStart = start + hopLength;
+    if (nextStart + blockLength > frames) break;
+    const removeEnd = Math.min(frames, nextStart);
+    for (let frame = start; frame < removeEnd; frame++) rollingEnergy -= frameEnergy(frame);
+    const addStart = start + blockLength;
+    const addEnd = Math.min(frames, nextStart + blockLength);
+    for (let frame = addStart; frame < addEnd; frame++) rollingEnergy += frameEnergy(frame);
+  }
+  if (!blockEnergies.length) return null;
+  const toLufs = (energy) => energy > 0 ? -0.691 + 10 * Math.log10(energy) : -Infinity;
+  const absoluteGate = -70;
+  const absoluteBlocks = blockEnergies.filter((energy) => toLufs(energy) >= absoluteGate);
+  if (!absoluteBlocks.length) return null;
+  const preliminaryEnergy = absoluteBlocks.reduce((sum, value) => sum + value, 0) / absoluteBlocks.length;
+  const relativeGate = toLufs(preliminaryEnergy) - 10;
+  const gatedBlocks = absoluteBlocks.filter((energy) => toLufs(energy) >= Math.max(absoluteGate, relativeGate));
+  if (!gatedBlocks.length) return null;
+  const integratedEnergy = gatedBlocks.reduce((sum, value) => sum + value, 0) / gatedBlocks.length;
+  return toLufs(integratedEnergy);
+}
+
+async function measureApproxTruePeak(buffer, onProgress = null) {
+  let peak = 0;
+  const chunkSize = 262144;
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const data = buffer.getChannelData(channel);
+    for (let chunkStart = 0; chunkStart < data.length; chunkStart += chunkSize) {
+      const chunkEnd = Math.min(data.length, chunkStart + chunkSize);
+      for (let index = chunkStart; index < chunkEnd; index++) {
+        const current = data[index];
+        peak = Math.max(peak, Math.abs(current));
+        if (index === 0 || index >= data.length - 2) continue;
+        const y0 = data[index - 1], y1 = current, y2 = data[index + 1], y3 = data[index + 2];
+        const a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        const b = y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3;
+        const c = -0.5 * y0 + 0.5 * y2;
+        for (let phase = 1; phase < 4; phase++) {
+          const t = phase * 0.25;
+          peak = Math.max(peak, Math.abs(((a * t + b) * t + c) * t + y1));
+        }
+      }
+      if (onProgress) onProgress(((channel * data.length + chunkEnd) / (buffer.numberOfChannels * data.length)) * 100);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+  return masterGainToDb(peak);
+}
+
+function calculateMasterStats() {
+  const analyzed = mastering.tracks.filter((track) => Number.isFinite(track.lufs) && Number.isFinite(track.truePeak));
+  if (!analyzed.length) return null;
+  const meanEnergy = analyzed.reduce((sum, track) => sum + Math.pow(10, (track.lufs + 0.691) / 10), 0) / analyzed.length;
+  const averageLufs = -0.691 + 10 * Math.log10(meanEnergy);
+  const loudnessValues = analyzed.map((track) => track.lufs);
+  const peakEnergy = analyzed.reduce((sum, track) => sum + Math.pow(10, track.truePeak / 10), 0) / analyzed.length;
+  return {
+    count: analyzed.length,
+    averageLufs,
+    spread: Math.max(...loudnessValues) - Math.min(...loudnessValues),
+    averagePeak: 10 * Math.log10(Math.max(1e-12, peakEnergy)),
+    min: Math.min(...loudnessValues),
+    max: Math.max(...loudnessValues),
+  };
+}
+
+function renderMasterStats() {
+  const stats = calculateMasterStats();
+  const analyzedCount = stats?.count || 0;
+  elements.masterAverageLufs.textContent = stats ? formatLufs(stats.averageLufs) : '—';
+  elements.masterLoudnessSpread.textContent = stats ? `${stats.spread.toFixed(1)} LU` : '—';
+  elements.masterSpreadHint.textContent = stats ? `От ${stats.min.toFixed(1)} до ${stats.max.toFixed(1)} LUFS` : 'Разница между самым тихим и громким';
+  elements.masterTrackCount.textContent = `${mastering.tracks.length} / 20`;
+  elements.masterAnalysisState.textContent = mastering.busy ? 'Идёт обработка…' : `${analyzedCount} проанализировано`;
+  elements.masterAveragePeak.textContent = stats ? formatDbtp(stats.averagePeak) : '—';
+  elements.masterCountBadge.textContent = String(mastering.tracks.length);
+  elements.masterClearButton.disabled = !mastering.tracks.length || mastering.busy;
+  elements.masterAllButton.disabled = !mastering.tracks.some((track) => Number.isFinite(track.lufs)) || mastering.busy;
+}
+
+function renderMasterTrackList() {
+  const hasTracks = mastering.tracks.length > 0;
+  elements.masterEmpty.hidden = hasTracks;
+  elements.masterTrackList.hidden = !hasTracks;
+  elements.masterTrackList.innerHTML = '';
+  elements.masterCountBadge.textContent = String(mastering.tracks.length);
+  mastering.tracks.forEach((track) => {
+    const row = document.createElement('div');
+    row.className = 'master-track-row';
+    row.title = track.error || '';
+    const pending = track.status === 'analyzing';
+    const failed = track.status === 'error';
+    const gainDb = Number.isFinite(track.lufs) ? mastering.targetLufs - track.lufs : 0;
+    const wouldLimit = Number.isFinite(track.truePeak) && track.truePeak + gainDb > mastering.truePeakCeiling + 0.05;
+    const resultLabel = Number.isFinite(track.masteredLufs)
+      ? formatLufs(track.masteredLufs)
+      : Number.isFinite(track.lufs) ? (wouldLimit ? 'Пик-контроль' : formatLufs(mastering.targetLufs)) : '—';
+    const resultClass = wouldLimit || (Number.isFinite(track.masteredLufs) && track.masteredLufs < mastering.targetLufs - 0.4) ? 'limited' : '';
+    const gainLabel = Number.isFinite(track.lufs) ? `${gainDb >= 0 ? '+' : '−'}${Math.abs(gainDb).toFixed(1)} dB к исходнику` : '';
+    row.innerHTML = `
+      <div class="master-track-name"><span class="master-track-icon">♫</span><div><strong title="${escapeHtml(track.name)}">${escapeHtml(track.name)}</strong><small>${formatTime(track.duration)} · ${formatBytes(track.size)}${pending ? ' · анализ…' : failed ? ' · ошибка' : ''}</small></div></div>
+      <div class="master-metric"><span>INTEGRATED</span><strong>${Number.isFinite(track.lufs) ? formatLufs(track.lufs) : (pending ? '…' : failed ? 'Ошибка' : '—')}</strong></div>
+      <div class="master-metric"><span>TRUE PEAK</span><strong class="${Number.isFinite(track.truePeak) && track.truePeak > -1 ? 'peak-hot' : ''}">${formatDbtp(track.truePeak)}</strong></div>
+      <div class="master-metric"><span>ПОСЛЕ МАСТЕРИНГА</span><strong class="master-projected ${resultClass}">${resultLabel}</strong><small>${Number.isFinite(track.masteredLufs) ? formatDbtp(track.masteredPeak) : gainLabel}</small></div>
+      <div class="master-row-actions"><button class="master-download" type="button" data-master-download="${track.id}" ${!Number.isFinite(track.lufs) || mastering.busy ? 'disabled' : ''}>Скачать master</button><button class="master-remove" type="button" data-master-remove="${track.id}" aria-label="Удалить трек" ${mastering.busy ? 'disabled' : ''}>×</button></div>`;
+    elements.masterTrackList.appendChild(row);
+  });
+  renderMasterStats();
+}
+
+async function addMasterFiles(fileList) {
+  if (mastering.busy) return;
+  const incoming = Array.from(fileList || []).filter((file) => file.type.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|flac|aac)$/i.test(file.name));
+  if (!incoming.length) { showToast('Выбери аудиофайлы для мастеринга.'); return; }
+  const available = Math.max(0, 20 - mastering.tracks.length);
+  const accepted = incoming.slice(0, available);
+  if (incoming.length > available) showToast(`Лимит — 20 треков. Добавлено ${accepted.length} из ${incoming.length}.`);
+  if (!accepted.length) { showToast('Уже добавлено 20 треков. Удали часть, чтобы добавить новые.'); return; }
+  mastering.busy = true;
+  setMasterControlsDisabled(true);
+  renderMasterTrackList();
+  setMasterProgress(0, 'Подготовка файлов…');
+  try {
+    const ctx = await getAudioContext();
+    for (let index = 0; index < accepted.length; index++) {
+      const file = accepted[index];
+      setMasterProgress((index / accepted.length) * 100, `Читаю файл ${index + 1} из ${accepted.length}: ${file.name}`);
+      try {
+        const data = await file.arrayBuffer();
+        let buffer = await ctx.decodeAudioData(data.slice(0));
+        const item = {
+          id: makeId(), name: file.name, size: file.size, duration: buffer.duration,
+          file, lufs: null, truePeak: null, masteredLufs: null, masteredPeak: null,
+          status: 'analyzing', error: null,
+        };
+        mastering.tracks.push(item);
+        renderMasterTrackList();
+        setMasterProgress(((index + 0.15) / accepted.length) * 100, `Анализирую ${index + 1} из ${accepted.length}: ${file.name}`);
+        try {
+          [item.lufs, item.truePeak] = await Promise.all([
+            analyzeIntegratedLufs(buffer),
+            measureApproxTruePeak(buffer),
+          ]);
+          if (!Number.isFinite(item.lufs)) throw new Error('Слишком тихий файл или цифровая тишина.');
+          item.status = 'ready';
+        } catch (error) {
+          item.status = 'error';
+          item.error = error.message || 'Не удалось измерить громкость.';
+          console.error('Loudness analysis failed:', file.name, error);
+        }
+        renderMasterTrackList();
+        setMasterProgress(((index + 1) / accepted.length) * 100, `Проанализировано ${index + 1} из ${accepted.length}`);
+        buffer = null;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      } catch (error) {
+        console.error('Could not decode mastering file:', file.name, error);
+        showToast(`Не удалось открыть: ${file.name}`);
+      }
+    }
+  } catch (error) {
+    console.error(error);
+    showToast(error.message || 'Не удалось запустить аудиоанализ.');
+  } finally {
+    mastering.busy = false;
+    setMasterControlsDisabled(false);
+    hideMasterProgress();
+    renderMasterTrackList();
+    showToast('Анализ альбома завершён.');
+  }
+}
+
+function updateMasterTarget(value) {
+  mastering.targetLufs = Math.max(-20, Math.min(-6, Number(value)));
+  const label = `${mastering.targetLufs < 0 ? '−' : '+'}${Math.abs(mastering.targetLufs).toFixed(1)} LUFS`;
+  elements.masterTargetValue.textContent = label;
+  elements.masterTargetCustomValue.textContent = label;
+  elements.masterTargetSlider.value = String(mastering.targetLufs);
+  document.querySelectorAll('.target-preset').forEach((button) => {
+    button.classList.toggle('active', Math.abs(Number(button.dataset.target) - mastering.targetLufs) < 0.001);
+  });
+  updateSliderFill(elements.masterTargetSlider);
+  mastering.tracks.forEach((track) => { track.masteredLufs = null; track.masteredPeak = null; });
+  renderMasterTrackList();
+}
+
+async function createLimitedMaster(inputBuffer, inputLufs, targetLufs, ceilingDb, onProgress = null) {
+  const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const channels = inputBuffer.numberOfChannels;
+  const frames = inputBuffer.length;
+  const sampleRate = inputBuffer.sampleRate;
+  const context = new OfflineContext(channels, frames, sampleRate);
+  const output = context.createBuffer(channels, frames, sampleRate);
+  const inputChannels = Array.from({ length: channels }, (_, channel) => inputBuffer.getChannelData(channel));
+  const outputChannels = Array.from({ length: channels }, (_, channel) => output.getChannelData(channel));
+  const framePeaks = new Float32Array(frames);
+  const chunkSize = 262144;
+  for (let chunkStart = 0; chunkStart < frames; chunkStart += chunkSize) {
+    const chunkEnd = Math.min(frames, chunkStart + chunkSize);
+    for (let frame = chunkStart; frame < chunkEnd; frame++) {
+      let peak = 0;
+      for (let channel = 0; channel < channels; channel++) peak = Math.max(peak, Math.abs(inputChannels[channel][frame]));
+      framePeaks[frame] = peak;
+    }
+    if (onProgress) onProgress(5 + (chunkEnd / frames) * 15);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  const staticGain = masterDbToGain(targetLufs - inputLufs);
+  const ceilingLinear = masterDbToGain(ceilingDb);
+  const lookAhead = Math.max(1, Math.round(sampleRate * 0.005));
+  const releaseSeconds = 0.08;
+  const releaseCoefficient = Math.exp(-1 / (releaseSeconds * sampleRate));
+  const deque = new Int32Array(frames + 1);
+  let head = 0, tail = 0, right = -1, currentLimiterGain = 1;
+
+  for (let chunkStart = 0; chunkStart < frames; chunkStart += chunkSize) {
+    const chunkEnd = Math.min(frames, chunkStart + chunkSize);
+    for (let frame = chunkStart; frame < chunkEnd; frame++) {
+      const end = Math.min(frames - 1, frame + lookAhead);
+      while (right < end) {
+        right++;
+        while (tail > head && framePeaks[deque[tail - 1]] <= framePeaks[right]) tail--;
+        deque[tail++] = right;
+      }
+      while (tail > head && deque[head] < frame) head++;
+      const futurePeak = tail > head ? framePeaks[deque[head]] : framePeaks[frame];
+      const desiredGain = futurePeak > 0 ? Math.min(1, ceilingLinear / (futurePeak * staticGain)) : 1;
+      if (desiredGain < currentLimiterGain) currentLimiterGain = desiredGain;
+      else currentLimiterGain = desiredGain + (currentLimiterGain - desiredGain) * releaseCoefficient;
+      const finalGain = staticGain * currentLimiterGain;
+      for (let channel = 0; channel < channels; channel++) {
+        outputChannels[channel][frame] = Math.max(-1, Math.min(1, inputChannels[channel][frame] * finalGain));
+      }
+    }
+    if (onProgress) onProgress(20 + (chunkEnd / frames) * 45);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  return output;
+}
+
+async function buildMasteredWav(track, targetLufs, ceilingDb, progressCallback = null) {
+  const report = (percent, message) => { if (progressCallback) progressCallback(percent, message); };
+  report(2, `Открываю исходный файл: ${track.name}`);
+  const audioContext = await getAudioContext();
+  let sourceBytes = await track.file.arrayBuffer();
+  let masterInput = await audioContext.decodeAudioData(sourceBytes.slice(0));
+  sourceBytes = null;
+  let mastered = await createLimitedMaster(masterInput, track.lufs, targetLufs, ceilingDb, (percent) => report(percent, `Нормализую и ограничиваю пики: ${track.name}`));
+  masterInput = null;
+  report(70, 'Проверяю итоговую громкость и True Peak…');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  let peak = await measureApproxTruePeak(mastered, (percent) => report(70 + percent * 0.12, 'Измеряю True Peak после обработки…'));
+  if (peak > ceilingDb + 0.05) {
+    const correction = masterDbToGain(ceilingDb - peak - 0.05);
+    for (let channel = 0; channel < mastered.numberOfChannels; channel++) {
+      const data = mastered.getChannelData(channel);
+      for (let index = 0; index < data.length; index++) data[index] *= correction;
+    }
+    peak = await measureApproxTruePeak(mastered);
+  }
+  const finalLufs = await analyzeIntegratedLufs(mastered);
+  report(92, 'Создаю 24-bit WAV…');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const wav = encodeWav(mastered, 24);
+  mastered = null;
+  report(100, 'Готово');
+  return { wav, finalLufs, peak };
+}
+
+async function masterAndDownload(trackId, button) {
+  const track = mastering.tracks.find((item) => item.id === trackId);
+  if (!track || !Number.isFinite(track.lufs) || mastering.busy) return;
+  mastering.busy = true;
+  setMasterControlsDisabled(true);
+  const targetLufs = mastering.targetLufs;
+  const ceilingDb = mastering.truePeakCeiling;
+  button.disabled = true;
+  button.textContent = 'Master…';
+  renderMasterStats();
+  try {
+    const result = await buildMasteredWav(track, targetLufs, ceilingDb, (percent, message) => setMasterProgress(percent, message));
+    const targetTag = `${Math.abs(targetLufs).toFixed(1).replace('.', '-')}-LUFS`;
+    downloadBlob(result.wav, `${cleanAudioName(track.name)}-mastered-${targetTag}.wav`);
+    track.masteredLufs = result.finalLufs;
+    track.masteredPeak = result.peak;
+    showToast(`Готово: ${formatLufs(result.finalLufs)} · ${formatDbtp(result.peak)}`);
+  } catch (error) {
+    console.error('Mastering export failed:', error);
+    showToast(error.message || 'Не удалось подготовить мастер-файл.');
+  } finally {
+    mastering.busy = false;
+    setMasterControlsDisabled(false);
+    hideMasterProgress();
+    renderMasterTrackList();
+  }
+}
+
+async function masterAllAndDownload() {
+  if (mastering.busy) return;
+  const readyTracks = mastering.tracks.filter((track) => Number.isFinite(track.lufs));
+  if (!readyTracks.length) { showToast('Сначала добавь и проанализируй аудиофайлы.'); return; }
+  mastering.busy = true;
+  setMasterControlsDisabled(true);
+  const targetLufs = mastering.targetLufs;
+  const ceilingDb = mastering.truePeakCeiling;
+  renderMasterTrackList();
+  try {
+    for (let index = 0; index < readyTracks.length; index++) {
+      const track = readyTracks[index];
+      const base = (index / readyTracks.length) * 100;
+      setMasterProgress(base, `Мастеринг ${index + 1} из ${readyTracks.length}: ${track.name}`);
+      const result = await buildMasteredWav(track, targetLufs, ceilingDb, (percent, message) => {
+        setMasterProgress(((index + percent / 100) / readyTracks.length) * 100, `${index + 1}/${readyTracks.length} · ${message}`);
+      });
+      const targetTag = `${Math.abs(targetLufs).toFixed(1).replace('.', '-')}-LUFS`;
+      downloadBlob(result.wav, `${cleanAudioName(track.name)}-mastered-${targetTag}.wav`);
+      track.masteredLufs = result.finalLufs;
+      track.masteredPeak = result.peak;
+      renderMasterTrackList();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    setMasterProgress(100, `Готово: подготовлено ${readyTracks.length} файлов`);
+    showToast(`Альбом обработан: ${readyTracks.length} WAV-файлов. Проверь разрешение браузера на множественные загрузки.`);
+  } catch (error) {
+    console.error('Batch mastering failed:', error);
+    showToast(error.message || 'Не удалось завершить пакетный мастеринг.');
+  } finally {
+    mastering.busy = false;
+    setMasterControlsDisabled(false);
+    hideMasterProgress();
+    renderMasterTrackList();
+  }
+}
+
+function removeMasterTrack(trackId) {
+  if (mastering.busy) return;
+  mastering.tracks = mastering.tracks.filter((track) => track.id !== trackId);
+  renderMasterTrackList();
+}
+
+function clearMasterTracks() {
+  if (mastering.busy) return;
+  mastering.tracks = [];
+  renderMasterTrackList();
+  hideMasterProgress();
+  showToast('Список альбома очищен.');
+}
+
+function wireMasteringEvents() {
+  document.querySelectorAll('[data-view]').forEach((link) => link.addEventListener('click', (event) => {
+    event.preventDefault();
+    switchView(link.dataset.view);
+  }));
+  elements.masterDropzone.addEventListener('click', () => elements.masterFileInput.click());
+  elements.masterFileInput.addEventListener('change', async (event) => {
+    await addMasterFiles(event.target.files);
+    event.target.value = '';
+  });
+  ['dragenter', 'dragover'].forEach((type) => elements.masterDropzone.addEventListener(type, (event) => {
+    event.preventDefault();
+    elements.masterDropzone.classList.add('dragover');
+  }));
+  ['dragleave', 'drop'].forEach((type) => elements.masterDropzone.addEventListener(type, (event) => {
+    event.preventDefault();
+    elements.masterDropzone.classList.remove('dragover');
+  }));
+  elements.masterDropzone.addEventListener('drop', (event) => addMasterFiles(event.dataTransfer.files));
+  elements.masterClearButton.addEventListener('click', clearMasterTracks);
+  elements.masterAllButton.addEventListener('click', masterAllAndDownload);
+  elements.masterTargetSlider.addEventListener('input', () => updateMasterTarget(elements.masterTargetSlider.value));
+  document.querySelectorAll('.target-preset').forEach((button) => button.addEventListener('click', () => updateMasterTarget(button.dataset.target)));
+  elements.truePeakCeiling.addEventListener('change', () => {
+    mastering.truePeakCeiling = Number(elements.truePeakCeiling.value);
+    mastering.tracks.forEach((track) => { track.masteredLufs = null; track.masteredPeak = null; });
+    renderMasterTrackList();
+  });
+  elements.masterTrackList.addEventListener('click', (event) => {
+    const download = event.target.closest('[data-master-download]');
+    const remove = event.target.closest('[data-master-remove]');
+    if (download) masterAndDownload(download.dataset.masterDownload, download);
+    if (remove) removeMasterTrack(remove.dataset.masterRemove);
+  });
+}
+
 function wireEvents() {
   const chooseFiles = () => elements.fileInput.click();
   elements.addFilesButton.addEventListener('click', chooseFiles);
@@ -655,7 +1170,11 @@ function wireEvents() {
   elements.dropzone.addEventListener('drop', async (event) => addFiles(event.dataTransfer.files));
   document.addEventListener('dragover', (event) => event.preventDefault());
   document.addEventListener('drop', (event) => {
-    if (!elements.dropzone.contains(event.target)) { event.preventDefault(); addFiles(event.dataTransfer.files); }
+    if (!elements.dropzone.contains(event.target) && !elements.masterDropzone.contains(event.target)) {
+      event.preventDefault();
+      if (elements.masteringView.contains(event.target)) addMasterFiles(event.dataTransfer.files);
+      else addFiles(event.dataTransfer.files);
+    }
   });
   elements.clearButton.addEventListener('click', () => {
     stopPlayback(true); state.tracks = []; resetEditor(); showToast('Очередь очищена.');
@@ -672,9 +1191,14 @@ function wireEvents() {
     const rect = elements.waveWrap.getBoundingClientRect();
     seekTo((event.clientX - rect.left) / rect.width);
   });
-  elements.slowedPreset?.addEventListener('click', () => { applySettings(PRESETS.slowed); showToast('Slowed + Reverb применён ☾'); });
-  elements.nightcorePreset?.addEventListener('click', () => { applySettings(PRESETS.nightcore); showToast('Nightcore применён ✧'); });
-  $('resetButton').addEventListener('click', () => { applySettings(PRESETS.original); showToast('Все эффекты сброшены.'); });
+  document.querySelectorAll('.preset-card[data-preset]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const key = button.dataset.preset;
+      applySettings(PRESETS[key], true, key);
+      showToast(`${button.querySelector('strong').textContent} — пресет применён.`);
+    });
+  });
+  $('resetButton').addEventListener('click', () => { applySettings(PRESETS.none, true, 'none'); showToast('Исходное звучание восстановлено.'); });
   const controls = [
     [elements.speedSlider, 'speed'], [elements.pitchSlider, 'pitch'], [elements.reverbSlider, 'reverb'],
     [elements.bassSlider, 'bass'], [elements.volumeSlider, 'volume'],
@@ -682,12 +1206,12 @@ function wireEvents() {
   controls.forEach(([slider, key]) => slider.addEventListener('input', () => {
     const settings = { speed: state.speed, pitch: state.pitch, reverb: state.reverb, bass: state.bass, volume: state.volume };
     settings[key] = Number(slider.value);
-    applySettings(settings, false);
+    applySettings(settings, false, null);
     if (key === 'speed') setStatus('Скорость изменена.');
   }));
   elements.quickVolume.addEventListener('input', () => {
     const settings = { speed: state.speed, pitch: state.pitch, reverb: state.reverb, bass: state.bass, volume: Number(elements.quickVolume.value) };
-    applySettings(settings, false);
+    applySettings(settings, false, null);
   });
   elements.downloadButton.addEventListener('click', exportTrack);
   window.addEventListener('resize', drawProgressAfterResize);
@@ -699,8 +1223,12 @@ function wireEvents() {
 
 function initialize() {
   updateEffectLabels();
+  updatePresetSelection();
   renderTrackList();
   wireEvents();
+  wireMasteringEvents();
+  updateMasterTarget(-14);
+  renderMasterTrackList();
 }
 
 initialize();
